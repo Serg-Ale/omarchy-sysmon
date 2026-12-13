@@ -55,11 +55,28 @@ Panel {
   }
   readonly property string barTop: metricSetting("barTop", "cpu")
   readonly property string barBottom: metricSetting("barBottom", "disk")
-  readonly property bool barNetwork: !(settings && (settings.barNetwork === false || settings.barNetwork === "false"))
+  // Small screens (a laptop panel) have no room for the whole line: it would
+  // run into the clock beside it, so they drop the network rates and keep the
+  // first three metrics.
+  readonly property bool narrowScreen: Screen.width < 1600
+  readonly property bool barNetwork: !(settings && (settings.barNetwork === false || settings.barNetwork === "false")) && !(narrowScreen && barMetricList.length > 0)
   readonly property int warnTemp: intSetting("warnTemp", 85, 50, 110)
   readonly property int warnUsage: intSetting("warnUsage", 90, 50, 100)
+  // Optional `barMetrics` (array or "cpu,memory,gpu" text) puts any number of
+  // metrics on the one-line layout, in that order. Unset: top and bottom only.
+  readonly property var barMetricList: {
+    var raw = settings ? settings.barMetrics : null
+    var list = Array.isArray(raw) ? raw : (typeof raw === "string" ? raw.split(",") : [])
+    var out = []
+    for (var i = 0; i < list.length; i++) {
+      var k = String(list[i]).trim()
+      if (metricKeys.indexOf(k) >= 0 && out.indexOf(k) < 0) out.push(k)
+    }
+    return narrowScreen ? out.slice(0, 3) : out
+  }
+  readonly property bool multiBar: barLayout === "line" && barMetricList.length > 0
   // Compact shows the top metric only; the other layouts show both.
-  readonly property var shownMetrics: barLayout === "compact" ? [barTop] : [barTop, barBottom]
+  readonly property var shownMetrics: multiBar ? barMetricList : (barLayout === "compact" ? [barTop] : [barTop, barBottom])
   readonly property bool gpuOnBar: shownMetrics.indexOf("gpu") >= 0
 
   // ---------- History ----------
@@ -170,16 +187,24 @@ Panel {
   // the same way; Style.spaceReal applies the theme's [spacing] scale, so a
   // change to it moves these gaps along with the rest of the bar.
   readonly property real stockMargin: 8.5
-  readonly property real barItemGap: Style.spaceReal(stockMargin) * 2
+  readonly property real barItemGap: Style.spaceReal(stockMargin)
 
   // Pieces of the one-line layouts, each coloured on its own. `sample` is
   // the widest usual value, reserved so the line keeps its width; a rarer
   // wider one (100%) grows its slot for as long as it lasts.
   readonly property var lineSegments: {
     var d = snapshot
-    var out = [{ key: barTop, icon: metricIcons[barTop], value: metricValue(barTop), sample: "99%" }]
-    if (barLayout === "compact") return out
-    out.push({ key: barBottom, icon: metricIcons[barBottom], value: metricValue(barBottom), sample: "99%" })
+    var out = []
+    if (multiBar) {
+      for (var m = 0; m < barMetricList.length; m++) {
+        var mk = barMetricList[m]
+        out.push({ key: mk, icon: metricIcons[mk], value: metricValue(mk), sample: "99%" })
+      }
+    } else {
+      out.push({ key: barTop, icon: metricIcons[barTop], value: metricValue(barTop), sample: "99%" })
+      if (barLayout === "compact") return out
+      out.push({ key: barBottom, icon: metricIcons[barBottom], value: metricValue(barBottom), sample: "99%" })
+    }
     if (barNetwork && d && d.net) {
       out.push({ key: "", icon: "↓", value: rateShort(d.net.rx), sample: "8.8M" })
       out.push({ key: "", icon: "↑", value: rateShort(d.net.tx), sample: "8.8M" })
@@ -479,6 +504,12 @@ Panel {
       font.pixelSize: Style.font.bodySmall
     }
   }
+
+  // The script only samples the GPU for the bar when started with
+  // --gpu-always, so restart it if the bar starts (or stops) showing the GPU
+  // after settings load.
+  onGpuOnBarChanged: if (feed.running) { feed.running = false; feedRestart.restart() }
+  Timer { id: feedRestart; interval: 300; onTriggered: feed.running = true }
 
   Process {
     id: feed

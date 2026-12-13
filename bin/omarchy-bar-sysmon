@@ -339,6 +339,57 @@ stop_nvsmi() {
 trap stop_nvsmi EXIT
 trap 'exit 0' TERM INT HUP
 
+# Intel GPUs expose no load counter in sysfs. intel_gpu_top (needs CAP_PERFMON:
+# sudo setcap cap_perfmon+ep "$(readlink -f "$(which intel_gpu_top)")") has a
+# list mode that prints one text line per interval, drained exactly like
+# nvidia-smi above. The load is the busiest engine; memory is shared with the
+# system so none is reported. Runs on the same wanted/linger schedule.
+igt_line="" igt_restart=0 igt_name=""
+igtop=""
+for d in /usr/bin /bin /opt/bin; do [[ -x $d/intel_gpu_top ]] && igtop=$d/intel_gpu_top && break; done
+if [[ -n $igtop ]]; then
+  for card in /sys/class/drm/card[0-9]; do
+    [[ -r $card/device/vendor && $(<"$card/device/vendor") == 0x8086 ]] || continue
+    igt_name="Intel Graphics"
+    break
+  done
+fi
+[[ -n $igt_name ]] || igtop=""
+start_igt() {
+  [[ -n $igtop ]] || return
+  [[ -n ${IGT_PID:-} ]] && kill -0 "$IGT_PID" 2>/dev/null && return
+  coproc IGT {
+    exec "$igtop" -l -s $((interval * 1000)) 2>/dev/null
+  }
+}
+stop_igt() {
+  [[ -n ${IGT_PID:-} ]] && kill "$IGT_PID" 2>/dev/null
+  wait "${IGT_PID:-}" 2>/dev/null
+  unset IGT_PID
+  igt_line=""
+}
+((nv_wanted)) && start_igt
+trap 'stop_nvsmi; stop_igt' EXIT
+
+drain_igt() {
+  local line
+  [[ -n $igtop ]] || return
+  if ((!nv_wanted)); then
+    if [[ -n ${IGT_PID:-} ]] && ((now_out >= nv_stop_at)); then stop_igt; fi
+    [[ -n ${IGT_PID:-} ]] || return
+  fi
+  if [[ -z ${IGT_PID:-} ]] || ! kill -0 "$IGT_PID" 2>/dev/null; then
+    igt_line=""
+    if ((igt_restart++ % 30 == 0)); then start_igt; fi
+    return
+  fi
+  while read -r -t 0 -u "${IGT[0]}" 2>/dev/null; do
+    IFS= read -r -u "${IGT[0]}" line || break
+    ((${#line} <= 256)) || continue
+    [[ $line =~ ^[[:space:]]*[0-9] ]] && igt_line=$line
+  done
+}
+
 gpus=""
 
 # Keep the newest line per GPU index; older lines queued since the last tick
@@ -372,6 +423,22 @@ sample_gpu() {
   local line idx name util mused mtotal temp power entry i busy vused vtotal t pw jn
   gpus=""
   drain_nvsmi
+  drain_igt
+  if [[ -n $igt_line ]]; then
+    # Freq req act | IRQ RC6 | Power gpu pkg | busy% se wa for RCS BCS VCS VECS
+    local _r _a _i _rc6 pw_gpu _pkg b1 _s1 _w1 b2 _s2 _w2 b3 _s3 _w3 b4 _
+    read -r _r _a _i _rc6 pw_gpu _pkg b1 _s1 _w1 b2 _s2 _w2 b3 _s3 _w3 b4 _ <<<"$igt_line"
+    local top=0 v
+    for v in "$b1" "$b2" "$b3" "$b4"; do
+      [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] || continue
+      v=${v%%.*}
+      ((v > top)) && top=$v
+    done
+    num_or_null "$pw_gpu"; pw=$num_out
+    printf -v entry '{"name":"%s","pct":%d,"memUsed":null,"memTotal":null,"temp":null,"power":%s}' \
+      "$igt_name" "$top" "$pw"
+    gpus+="${gpus:+,}$entry"
+  fi
   for line in "${nv_lines[@]}"; do
     IFS=',' read -r idx name util mused mtotal temp power <<<"$line"
     name=${name# } name=${name#NVIDIA } name=${name#GeForce }
@@ -556,6 +623,7 @@ while :; do
         open)
           procs_on=1 nv_wanted=1
           start_nvsmi
+          start_igt
           # Take a baseline for the process list and tick again shortly.
           ((${#proc_a[@]} + ${#proc_b[@]})) || { dt_us=1000000; sample_procs; }
           deadline_us=$((now_out + 500000))
